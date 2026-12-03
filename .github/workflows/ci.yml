@@ -12,8 +12,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install (no torch needed: tests use a fake embedder and fake Claude client)
-        run: pip install -e ".[dev]"
+      - name: Install (no torch needed: tests use a fake embedder, a fake LLM provider, moto for S3)
+        run: pip install -e ".[dev,faiss]" cfn-lint
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest -q
+      - name: Validate infrastructure files
+        run: |
+          cfn-lint infra/template.yaml
+          docker compose -f docker-compose.yml config -q

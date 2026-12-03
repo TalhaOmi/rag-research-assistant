@@ -3,6 +3,10 @@
 Design decision: a chunk NEVER crosses a page boundary. Every chunk therefore has exactly one
 page number, so a citation like [2304.01543v1, p.4] is always correct. The price is that a
 sentence running over a page break gets cut in two.
+
+Incremental ingestion: `ingest_document` chunks ONE PDF (from bytes, so it works for a local
+file, an S3 object or an upload alike) and `plan_sync` compares what storage holds with what is
+already indexed, so only new or changed documents are processed.
 """
 
 from __future__ import annotations
@@ -10,12 +14,14 @@ from __future__ import annotations
 import csv
 import re
 import unicodedata
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import pymupdf
 
 from paper_assistant import config
+from paper_assistant.storage.base import StoredDoc
 
 WORDS_PER_TOKEN = 0.75  # rule of thumb for English: 1 token ~ 0.75 words
 MIN_CHUNK_WORDS = 20  # drop crumbs such as a page holding only a figure caption
@@ -75,14 +81,29 @@ def chunk_text(text: str, size: int, overlap: int) -> list[str]:
     return chunks
 
 
+class IngestError(ValueError):
+    """The document cannot be indexed (not a readable PDF, or it has no extractable text)."""
+
+
+def _pages_from_document(doc: pymupdf.Document, paper_id: str) -> list[Page]:
+    return [
+        Page(paper_id, number, clean_text(page.get_text()))
+        for number, page in enumerate(doc, start=1)
+    ]
+
+
 def load_pdf_pages(path: Path) -> list[Page]:
     """Extract cleaned text for every page. Page numbers start at 1."""
-    paper_id = Path(path).stem
-    pages = []
     with pymupdf.open(path) as doc:
-        for number, page in enumerate(doc, start=1):
-            pages.append(Page(paper_id, number, clean_text(page.get_text())))
-    return pages
+        return _pages_from_document(doc, Path(path).stem)
+
+
+def load_pdf_pages_from_bytes(data: bytes, paper_id: str) -> list[Page]:
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            return _pages_from_document(doc, paper_id)
+    except Exception as error:  # noqa: BLE001 - pymupdf raises several error types
+        raise IngestError(f"{paper_id}: not a readable PDF ({error})") from error
 
 
 _REF_HEADING = re.compile(r"\b(References|REFERENCES|Bibliography|BIBLIOGRAPHY)\b")
@@ -120,6 +141,65 @@ def pages_to_chunks(
             chunk_id = f"{page.paper_id}:p{page.page}:c{n}"
             chunks.append(Chunk(chunk_id, page.paper_id, page.page, piece))
     return chunks
+
+
+@dataclass(frozen=True)
+class IngestedDocument:
+    doc_id: str
+    chunks: list[Chunk]
+    n_pages: int
+
+
+def ingest_document(
+    doc_id: str,
+    data: bytes,
+    *,
+    chunk_tokens: int = config.CHUNK_TOKENS,
+    overlap_tokens: int = config.OVERLAP_TOKENS,
+    drop_references: bool = False,
+) -> IngestedDocument:
+    """Chunk one PDF given as bytes. Raises IngestError if it cannot yield any text."""
+    pages = load_pdf_pages_from_bytes(data, doc_id)
+    n_pages = len(pages)
+    if drop_references:
+        pages = strip_references(pages)
+    chunks = pages_to_chunks(pages, tokens_to_words(chunk_tokens), tokens_to_words(overlap_tokens))
+    if not chunks:
+        raise IngestError(
+            f"{doc_id}: no extractable text (a scanned PDF needs OCR, which is not supported)"
+        )
+    return IngestedDocument(doc_id, chunks, n_pages)
+
+
+@dataclass
+class SyncPlan:
+    """What a sync must do. `adopted` documents are already indexed from before fingerprints
+    were recorded: they are only stamped with their fingerprint, never re-embedded."""
+
+    added: list[str] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+    adopted: list[str] = field(default_factory=list)
+
+
+def plan_sync(stored: Iterable[StoredDoc], registry: dict[str, dict]) -> SyncPlan:
+    """Diff storage against the index registry ({doc_id: {"fingerprint": ...}})."""
+    plan = SyncPlan()
+    seen = set()
+    for doc in sorted(stored, key=lambda d: d.doc_id):
+        seen.add(doc.doc_id)
+        entry = registry.get(doc.doc_id)
+        if entry is None:
+            plan.added.append(doc.doc_id)
+        elif entry.get("fingerprint") is None:
+            plan.adopted.append(doc.doc_id)
+        elif entry["fingerprint"] == doc.fingerprint:
+            plan.unchanged.append(doc.doc_id)
+        else:
+            plan.updated.append(doc.doc_id)
+    plan.removed = sorted(set(registry) - seen)
+    return plan
 
 
 def build_chunks(

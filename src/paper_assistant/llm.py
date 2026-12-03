@@ -1,21 +1,37 @@
-"""Thin wrapper around the Anthropic API: forced tool calls (guaranteed JSON shape) + disk cache.
+"""Provider factory and disk cache. The interface itself lives in `providers/base.py`.
 
-Why a forced tool call? Asking a model to "reply in JSON" sometimes yields prose around the
-JSON. Declaring a tool with an input schema and forcing the model to call it makes the API
-return arguments that match the schema, which is far more reliable.
-
-Why a cache? Evals re-run the same prompts many times while you tweak one thing. Caching by
-a hash of (model, prompt, tool) makes reruns free and, importantly, repeatable.
+Why a cache? Evals re-run the same prompts many times while you change one thing. Caching by a
+hash of (provider, model, prompt, tool) makes reruns free and repeatable. A cached completion
+keeps the usage and latency of the original call and is flagged `cached=True`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from paper_assistant import config
+from paper_assistant.providers.base import (
+    Completion,
+    LLMProvider,
+    ProviderConfigError,
+    ProviderError,
+    Usage,
+)
+
+__all__ = [
+    "CachedProvider",
+    "Completion",
+    "DiskCache",
+    "LLMProvider",
+    "ProviderConfigError",
+    "ProviderError",
+    "Usage",
+    "get_provider",
+]
 
 
 class DiskCache:
@@ -34,42 +50,67 @@ class DiskCache:
         self._path(key).write_text(json.dumps(value), encoding="utf-8")
 
 
-def get_client():
-    """Create an Anthropic client. Reads ANTHROPIC_API_KEY from the environment or a .env file."""
-    from anthropic import Anthropic
-    from dotenv import load_dotenv
+class CachedProvider(LLMProvider):
+    """Wrap any provider so identical requests are answered from disk."""
 
-    load_dotenv()
-    return Anthropic()
+    def __init__(self, inner: LLMProvider, cache: DiskCache):
+        self.inner, self.cache = inner, cache
+        self.name, self.model = inner.name, inner.model
+
+    def complete(self, *, system: str, user: str, tool: dict, max_tokens: int = 1024) -> Completion:
+        key = json.dumps([self.name, self.model, system, user, tool, max_tokens], sort_keys=True)
+        if (hit := self.cache.get(key)) is not None:
+            return Completion(
+                payload=hit["payload"],
+                usage=Usage(**hit["usage"]),
+                latency_ms=hit["latency_ms"],
+                provider=self.name,
+                model=self.model,
+                cached=True,
+            )
+        result = self.inner.complete(system=system, user=user, tool=tool, max_tokens=max_tokens)
+        self.cache.set(
+            key,
+            {
+                "payload": result.payload,
+                "usage": {
+                    "input_tokens": result.usage.input_tokens,
+                    "output_tokens": result.usage.output_tokens,
+                },
+                "latency_ms": result.latency_ms,
+            },
+        )
+        return result
 
 
-def call_tool(
-    client,
-    *,
-    model: str,
-    system: str,
-    user: str,
-    tool: dict,
-    max_tokens: int = 1024,
-    cache: DiskCache | None = None,
-) -> dict:
-    """Send one prompt and return the arguments of the forced tool call as a dict."""
-    key = json.dumps([model, system, user, tool], sort_keys=True)
-    if cache is not None and (hit := cache.get(key)) is not None:
-        return hit
+def get_provider(
+    name: str | None = None, *, model: str | None = None, cache: DiskCache | None = None
+) -> LLMProvider:
+    """Build the provider called `name` (default: the PROVIDER setting)."""
+    name = (name or config.PROVIDER).lower()
+    if name == "ollama":
+        from paper_assistant.providers.ollama import OllamaProvider
 
-    response = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        system=system,
-        messages=[{"role": "user", "content": user}],
-        tools=[tool],
-        tool_choice={"type": "tool", "name": tool["name"]},
-    )
-    for block in response.content:
-        if getattr(block, "type", None) == "tool_use" and block.name == tool["name"]:
-            payload = dict(block.input)
-            if cache is not None:
-                cache.set(key, payload)
-            return payload
-    raise RuntimeError("Model did not return the expected tool call")
+        provider: LLMProvider = OllamaProvider(model)
+    elif name == "anthropic":
+        from paper_assistant.providers.anthropic import AnthropicProvider
+
+        provider = AnthropicProvider(model)
+    elif name == "bedrock":
+        from paper_assistant.providers.bedrock import BedrockProvider
+
+        provider = BedrockProvider(model)
+    else:
+        raise ProviderConfigError(
+            f"Unknown provider {name!r}. Choose one of: {', '.join(config.PROVIDERS)}"
+        )
+    return CachedProvider(provider, cache) if cache is not None else provider
+
+
+def configured_model(name: str) -> str:
+    """The model name a provider would use, without constructing it."""
+    return {
+        "ollama": config.OLLAMA_MODEL,
+        "anthropic": config.ANTHROPIC_MODEL,
+        "bedrock": os.getenv("BEDROCK_MODEL_ID", "(BEDROCK_MODEL_ID not set)"),
+    }[name]

@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Optional AWS resources for the Research Paper Assistant: a private, encrypted S3 bucket for
+  the PDFs and an IAM managed policy that lets the app read/write that bucket and invoke
+  Bedrock models. The app runs fine without any of this (local storage + Ollama).
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique name for the document bucket (lowercase letters, digits, hyphens).
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: 3-63 characters; lowercase letters, digits, hyphens and dots.
+  DocumentPrefix:
+    Type: String
+    Default: papers/
+    Description: Key prefix the app uses inside the bucket (must match S3_PREFIX). End with a slash.
+    AllowedPattern: "^[A-Za-z0-9_-]+/$"
+  BedrockModelArns:
+    Type: CommaDelimitedList
+    Description: >-
+      ARNs of the Bedrock models/inference profiles the app may invoke, comma separated
+      (the generation model and the embedding model). Least privilege: no wildcard default.
+  AttachToRoleName:
+    Type: String
+    Default: ""
+    Description: Optional. Name of an existing IAM role (for example your app's task role) to attach the policy to.
+
+Conditions:
+  HasRole: !Not [!Equals [!Ref AttachToRoleName, ""]]
+
+Resources:
+  DocumentBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  DocumentBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocumentBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt DocumentBucket.Arn
+              - !Sub "${DocumentBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  AppAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the paper assistant use its S3 bucket and invoke the listed Bedrock models.
+      Roles: !If [HasRole, [!Ref AttachToRoleName], !Ref "AWS::NoValue"]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListDocuments
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt DocumentBucket.Arn
+            Condition:
+              StringLike:
+                "s3:prefix": [!Ref DocumentPrefix, !Sub "${DocumentPrefix}*"]
+          - Sid: ReadWriteDocuments
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub "${DocumentBucket.Arn}/${DocumentPrefix}*"
+          - Sid: InvokeBedrockModels
+            Effect: Allow
+            # The Converse API is authorised by bedrock:InvokeModel.
+            Action: bedrock:InvokeModel
+            Resource: !Ref BedrockModelArns
+
+Outputs:
+  BucketName:
+    Description: Set S3_BUCKET to this and STORAGE_BACKEND=s3.
+    Value: !Ref DocumentBucket
+  AccessPolicyArn:
+    Description: Attach this managed policy to the role your app runs as.
+    Value: !Ref AppAccessPolicy

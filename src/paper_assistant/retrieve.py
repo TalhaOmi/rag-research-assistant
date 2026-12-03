@@ -10,9 +10,10 @@ from rank_bm25 import BM25Okapi
 
 from paper_assistant import config
 from paper_assistant.embedders import Embedder
-from paper_assistant.index import load_chunks, open_collection
+from paper_assistant.index import load_chunks
 from paper_assistant.ingest import Chunk
 from paper_assistant.retrieve_text import tokenize
+from paper_assistant.vectorstores import VectorStore, open_vector_store
 
 MODES = ("dense", "bm25", "hybrid")
 
@@ -44,7 +45,7 @@ class HybridRetriever:
         self,
         chunks: list[Chunk],
         embedder: Embedder,
-        collection=None,
+        store: VectorStore | None = None,
         *,
         candidates: int = config.CANDIDATES,
         rrf_k: int = config.RRF_K,
@@ -52,25 +53,23 @@ class HybridRetriever:
         self.chunks = chunks
         self.by_id = {c.chunk_id: c for c in chunks}
         self.embedder = embedder
-        self.collection = collection
+        self.store = store
         self.candidates = candidates
         self.rrf_k = rrf_k
         self._bm25 = BM25Okapi([tokenize(c.text) for c in chunks]) if chunks else None
 
     @classmethod
-    def from_index_dir(cls, index_dir: Path, embedder: Embedder, **kwargs) -> HybridRetriever:
-        return cls(load_chunks(index_dir), embedder, open_collection(index_dir), **kwargs)
+    def from_index_dir(
+        cls, index_dir: Path, embedder: Embedder, vector_store: str | None = None, **kwargs
+    ) -> HybridRetriever:
+        chunks = load_chunks(index_dir)
+        return cls(chunks, embedder, open_vector_store(index_dir, vector_store), **kwargs)
 
     def _dense_ranking(self, query: str) -> list[str]:
-        if self.collection is None:
-            raise RuntimeError("Dense search needs a vector collection")
-        n = min(self.candidates, self.collection.count())
-        if n == 0:
-            return []
-        result = self.collection.query(
-            query_embeddings=[self.embedder.embed_query(query)], n_results=n
-        )
-        return list(result["ids"][0])
+        if self.store is None:
+            raise RuntimeError("Dense search needs a vector store")
+        ids = self.store.query(self.embedder.embed_query(query), self.candidates)
+        return [i for i in ids if i in self.by_id]  # ignore vectors whose chunk is gone
 
     def _bm25_ranking(self, query: str) -> list[str]:
         tokens = tokenize(query)

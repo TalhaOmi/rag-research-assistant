@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from paper_assistant.api import app, get_assistant  # noqa: E402
 from paper_assistant.generate import Answer, Citation  # noqa: E402
+from paper_assistant.providers.base import ProviderConfigError, Usage  # noqa: E402
 
 from .conftest import make_hit  # noqa: E402
 
@@ -67,3 +68,49 @@ def test_missing_index_is_503(client):
 def test_generation_failure_is_502(client):
     use(RuntimeError("boom"))
     assert client.post("/ask", json={"question": "anything"}).status_code == 502
+
+
+def test_ask_reports_latency_breakdown_tokens_and_provider(client):
+    use(
+        Answer(
+            "q",
+            "SHAP [2304.01543v1, p.4].",
+            True,
+            [Citation("2304.01543v1", 4)],
+            [],
+            [make_hit("2304.01543v1", 4)],
+            usage=Usage(1200, 80),
+            latency_ms=950.4,
+            retrieval_ms=31.7,
+            provider="ollama",
+            model="llama3.2:3b",
+        )
+    )
+    body = client.post("/ask", json={"question": "What is SHAP?"}).json()
+    assert body["provider"] == "ollama" and body["model"] == "llama3.2:3b"
+    assert body["usage"] == {"input_tokens": 1200, "output_tokens": 80}
+    assert body["generation_ms"] == 950 and body["retrieval_ms"] == 31
+    assert body["cost_usd"] == 0.0  # local inference is free
+
+
+def test_cost_is_unknown_until_prices_are_configured(client, monkeypatch):
+    answer = Answer("q", "x", False, [], [], [], usage=Usage(1_000_000, 0), provider="anthropic")
+    use(answer)
+    monkeypatch.delenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", raising=False)
+    assert client.post("/ask", json={"question": "anything"}).json()["cost_usd"] is None
+    monkeypatch.setenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", "3")
+    monkeypatch.setenv("ANTHROPIC_OUTPUT_PRICE_PER_MTOK", "15")
+    assert client.post("/ask", json={"question": "anything"}).json()["cost_usd"] == 3.0
+
+
+def test_unconfigured_llm_is_503_not_502(client):
+    use(ProviderConfigError("ANTHROPIC_API_KEY is not set"))
+    response = client.post("/ask", json={"question": "anything"})
+    assert response.status_code == 503 and "ANTHROPIC_API_KEY" in response.json()["detail"]
+
+
+def test_uploaded_documents_get_no_arxiv_link(client):
+    hit = make_hit("My-Report", 2, "text")
+    use(Answer("q", "Fact [My-Report, p.2].", True, [Citation("My-Report", 2)], [], [hit]))
+    citation = client.post("/ask", json={"question": "anything"}).json()["citations"][0]
+    assert citation["url"] == ""

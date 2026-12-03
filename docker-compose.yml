@@ -1,0 +1,49 @@
+# Free, fully local stack: the app, an Ollama server, and a one-off job that downloads the model.
+#
+#   docker compose up --build
+#   open http://localhost:7860
+#
+# Nothing here needs a paid API key. First start downloads the model (about 2 GB for the default).
+# Uploading documents in the UI needs ADMIN_TOKEN:  ADMIN_TOKEN=some-long-random-value docker compose up
+# To keep the same Ollama model: OLLAMA_MODEL=llama3.2:3b (default). Change it for a bigger model.
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-llama3.2:3b}"]
+    restart: "no"
+
+  app:
+    build: .
+    ports:
+      - "7860:7860"
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      PROVIDER: ollama
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+    volumes:
+      # Uploaded PDFs and the index survive restarts. After rebuilding the image with a new
+      # corpus, run `docker compose down -v` once so the volume is refreshed from the image.
+      - app-data:/app/data
+
+volumes:
+  ollama-models:
+  app-data:

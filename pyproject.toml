@@ -4,12 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paper-assistant"
-version = "0.1.0"
-description = "RAG assistant over arXiv explainable-AI papers with page-level citations"
+version = "0.2.0"
+description = "Provider-independent RAG assistant with page-level citations, evals and document management"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "anthropic>=0.40",
   "pymupdf>=1.24",
   "rank-bm25>=0.2.2",
   "chromadb>=0.5",
@@ -19,12 +18,17 @@ dependencies = [
   "httpx>=0.27",
   "python-dotenv>=1.0",
   "pydantic>=2.6",
+  "python-multipart>=0.0.9",  # FastAPI needs this to accept file uploads
 ]
 
 [project.optional-dependencies]
 # Real embedding model (pulls in torch, so it is optional: tests and CI do not need it).
 embed = ["sentence-transformers>=3.0"]
-dev = ["pytest>=8", "ruff>=0.5"]
+# Paid or cloud backends are optional: the default provider (Ollama) needs none of them.
+anthropic = ["anthropic>=0.40"]
+bedrock = ["boto3>=1.34"]  # Bedrock LLM + embeddings, and S3 storage
+faiss = ["faiss-cpu>=1.8"]  # optional second vector store next to Chroma
+dev = ["pytest>=8", "ruff>=0.5", "anthropic>=0.40", "boto3>=1.34", "moto[s3]>=5.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -34,6 +38,7 @@ pythonpath = ["src", "."]
 testpaths = ["tests"]
 
 [tool.ruff]
+extend-exclude = ["scripts"]
 line-length = 100
 target-version = "py310"
 
@@ -44,4 +49,4 @@ select = ["E", "F", "I", "UP", "B"]
 "tests/*" = ["E501"]
 
 [tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Depends"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File", "fastapi.Form"]

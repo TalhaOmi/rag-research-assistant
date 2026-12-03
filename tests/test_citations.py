@@ -36,3 +36,15 @@ def test_split_into_valid_and_invalid():
     )
     assert valid == [Citation("2304.01543v1", 4)]
     assert invalid == [Citation("2304.01543v1", 5), Citation("9999.99999v1", 1)]
+
+
+def test_parses_uploaded_document_ids():
+    text = "A [my-report_v2, p.3]. B [Annual.Report.2024, page 10]."
+    assert parse_inline_citations(text) == [
+        Citation("my-report_v2", 3),
+        Citation("Annual.Report.2024", 10),
+    ]
+
+
+def test_source_labels_are_not_citations():
+    assert parse_inline_citations("As shown in [S1] and [S2, S3].") == []
